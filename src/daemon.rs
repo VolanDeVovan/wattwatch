@@ -8,237 +8,201 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
-use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
-use serde::Serialize;
-use serde_json::Value;
+use anyhow::{Context, Result, bail};
+use rumqttc::{AsyncClient, Event, EventLoop, MqttOptions, Packet, QoS};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixListener;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
-use crate::config::{Config, DeviceKind};
-use crate::ecoflow::{self, Summary, Telemetry};
+use crate::config::{Broker, Config};
+use crate::device::Device;
+use crate::snapshot::Snapshot;
+use crate::state::StateFile;
 
-#[derive(Serialize)]
-pub struct Snapshot {
-    pub version: u32,
-    pub devices: Vec<DeviceSnapshot>,
-}
-
-#[derive(Serialize)]
-pub struct DeviceSnapshot {
-    pub name: String,
-    pub label: String,
-    #[serde(rename = "type")]
-    pub kind: &'static str,
-    pub serial: String,
-    pub model: Option<String>,
-    pub online: bool,
-    /// Unix time of the last message, seconds.
-    pub last_seen: Option<u64>,
-    pub summary: Summary,
-    pub fields: BTreeMap<String, Value>,
-    pub unknown: BTreeMap<String, Value>,
-}
-
-struct Device {
-    name: String,
-    label: String,
-    serial: String,
-    model: Option<String>,
-    filter: String,
-    telemetry: Telemetry,
-    last_seen: Option<u64>,
-}
+/// How often state is saved and `online` flags are re-evaluated.
+const TICK: Duration = Duration::from_secs(5);
+const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// MQTT topic filter match (`+` and a trailing `#`).
-fn matches(filter: &str, topic: &str) -> bool {
-    let mut t = topic.split('/');
+fn topic_matches(filter: &str, topic: &str) -> bool {
+    let mut levels = topic.split('/');
     for f in filter.split('/') {
         match f {
             "#" => return true,
             "+" => {
-                if t.next().is_none() {
+                if levels.next().is_none() {
                     return false;
                 }
             }
             f => {
-                if t.next() != Some(f) {
+                if levels.next() != Some(f) {
                     return false;
                 }
             }
         }
     }
-    t.next().is_none()
-}
-
-impl Device {
-    fn snapshot(&self, stale: u64) -> DeviceSnapshot {
-        DeviceSnapshot {
-            name: self.name.clone(),
-            label: self.label.clone(),
-            kind: "ecoflow",
-            serial: self.serial.clone(),
-            model: self.model.clone(),
-            online: self.last_seen.is_some_and(|t| now().saturating_sub(t) <= stale),
-            last_seen: self.last_seen,
-            summary: self.telemetry.summary(),
-            fields: self.telemetry.fields.clone(),
-            unknown: self.telemetry.unknown.clone(),
-        }
-    }
+    levels.next().is_none()
 }
 
 pub async fn run(config: Config) -> Result<()> {
-    let mut devices: Vec<Device> = config
-        .devices
-        .iter()
-        .map(|d| match &d.kind {
-            DeviceKind::Ecoflow { serial, model } => Device {
-                name: d.name.clone(),
-                label: d.label.clone().unwrap_or_else(|| d.name.clone()),
-                serial: serial.clone(),
-                model: model.clone().or_else(|| ecoflow::model(serial).map(str::to_owned)),
-                filter: ecoflow::topic_filter(serial),
-                telemetry: Telemetry::default(),
-                last_seen: None,
-            },
-        })
-        .collect();
-    let state_path = config.state_file.clone().unwrap_or_else(crate::config::default_state_path);
-    load_state(&state_path, &mut devices);
-    let mut dirty = false;
-    let mut saved_at = 0u64;
-    let stale = config.stale_after_secs;
-    let render = |devices: &[Device]| {
-        serde_json::to_string(&Snapshot { version: 1, devices: devices.iter().map(|d| d.snapshot(stale)).collect() })
-            .expect("snapshot serialises")
-    };
+    let mut devices: Vec<Device> = config.devices.iter().map(Device::from_config).collect();
+    let state = StateFile::new(config.state_path());
+    state.load(&mut devices);
 
-    let socket = config.socket.clone().unwrap_or_else(crate::config::default_socket_path);
-    let (tx, rx) = watch::channel(render(&devices));
+    let (client, mut events) = AsyncClient::new(mqtt_options(&config.broker)?, 64);
+    let socket = config.socket_path();
+    let (snapshots, rx) = watch::channel(render(&devices, config.stale_after_secs));
     serve(&socket, rx)?;
 
-    let host = hostname();
-    let client_id = config.broker.client_id.clone().unwrap_or_else(|| format!("wattwatch-{host}"));
-    let mut opts = MqttOptions::new(client_id, &config.broker.host, config.broker.port);
+    let mut daemon = Daemon {
+        broker: config.broker.host.clone(),
+        devices,
+        stale_after: config.stale_after_secs,
+        state,
+        snapshots,
+        client,
+        republish: config.publish.as_ref().map(|p| Republish::new(&p.prefix)),
+    };
+    let result = daemon.run(&mut events).await;
+    daemon.state.save(&daemon.devices, now());
+    let _ = std::fs::remove_file(&socket);
+    result
+}
+
+fn mqtt_options(broker: &Broker) -> Result<MqttOptions> {
+    let client_id = broker.client_id.clone().unwrap_or_else(|| format!("wattwatch-{}", hostname()));
+    let mut opts = MqttOptions::new(client_id, &broker.host, broker.port);
     opts.set_keep_alive(Duration::from_secs(30));
     opts.set_max_packet_size(1 << 20, 1 << 20);
-    if let Some(user) = &config.broker.username {
-        opts.set_credentials(user, config.password()?.unwrap_or_default());
+    if let Some(user) = &broker.username {
+        opts.set_credentials(user, broker.password()?.unwrap_or_default());
     }
-    let (client, mut events) = AsyncClient::new(opts, 64);
-    let publish_prefix = config.publish.as_ref().map(|p| p.prefix.trim_end_matches('/').to_owned());
-
-    let mut tick = tokio::time::interval(Duration::from_secs(5));
-    let mut published: BTreeMap<String, String> = BTreeMap::new();
-    loop {
-        tokio::select! {
-            _ = tick.tick() => {
-                if dirty && now().saturating_sub(saved_at) >= 30 {
-                    save_state(&state_path, &devices);
-                    (dirty, saved_at) = (false, now());
-                }
-                // Online flags age with time, not only with messages.
-                tx.send_if_modified(|cur| {
-                    let next = render(&devices);
-                    if *cur == next { false } else { *cur = next; true }
-                });
-            }
-            event = events.poll() => match event {
-                Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                    info!(broker = %config.broker.host, "connected");
-                    for d in &devices {
-                        client.subscribe(&d.filter, QoS::AtMostOnce).await?;
-                    }
-                }
-                Ok(Event::Incoming(Packet::Publish(p))) => {
-                    let Some(d) = devices.iter_mut().find(|d| matches(&d.filter, &p.topic)) else { continue };
-                    match d.telemetry.ingest(&p.payload) {
-                        Ok(_) => {
-                            d.last_seen = Some(now());
-                            dirty = true;
-                        }
-                        Err(e) => debug!(topic = %p.topic, "undecodable payload: {e:#}"),
-                    }
-                    let snapshot = render(&devices);
-                    if let Some(prefix) = &publish_prefix {
-                        for d in &devices {
-                            let body = serde_json::to_string(&d.snapshot(stale))?;
-                            if published.get(&d.name) != Some(&body) {
-                                client.publish(format!("{prefix}/{}/state", d.name), QoS::AtMostOnce, true, body.clone()).await?;
-                                published.insert(d.name.clone(), body);
-                            }
-                        }
-                    }
-                    tx.send_if_modified(|cur| if *cur == snapshot { false } else { *cur = snapshot; true });
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    warn!("broker: {e}; retrying in 5 s");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
-            },
-            _ = tokio::signal::ctrl_c() => break,
-        }
-    }
-    save_state(&state_path, &devices);
-    let _ = std::fs::remove_file(&socket);
-    Ok(())
-}
-
-/// Stations send a full report only when they connect, so the last known
-/// fields are kept across daemon restarts, by serial number.
-#[derive(Serialize, serde::Deserialize, Default)]
-struct Saved {
-    fields: BTreeMap<String, Value>,
-    last_seen: Option<u64>,
-}
-
-fn load_state(path: &Path, devices: &mut [Device]) {
-    let Ok(text) = std::fs::read_to_string(path) else { return };
-    let Ok(mut saved) = serde_json::from_str::<BTreeMap<String, Saved>>(&text) else {
-        warn!(path = %path.display(), "ignoring unreadable state file");
-        return;
-    };
-    for d in devices {
-        if let Some(s) = saved.remove(&d.serial) {
-            d.telemetry.fields = s.fields;
-            d.last_seen = s.last_seen;
-        }
-    }
-}
-
-fn save_state(path: &Path, devices: &[Device]) {
-    let saved: BTreeMap<&str, Saved> =
-        devices.iter().map(|d| (d.serial.as_str(), Saved { fields: d.telemetry.fields.clone(), last_seen: d.last_seen })).collect();
-    let write = || -> Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&saved)?)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    };
-    if let Err(e) = write() {
-        warn!(path = %path.display(), "saving state: {e:#}");
-    }
+    Ok(opts)
 }
 
 fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_owned()).unwrap_or_else(|_| "host".into())
 }
 
+/// The socket line for the devices as they are now.
+fn render(devices: &[Device], stale_after: u64) -> String {
+    let now = now();
+    let snapshot = Snapshot::new(devices.iter().map(|d| d.snapshot(now, stale_after)).collect());
+    serde_json::to_string(&snapshot).expect("snapshot serialises")
+}
+
+/// Retained per-device copies of the snapshot on the broker (`[publish]`).
+struct Republish {
+    prefix: String,
+    /// The last body sent per device name, to send only changes.
+    sent: BTreeMap<String, String>,
+}
+
+impl Republish {
+    fn new(prefix: &str) -> Self {
+        Self { prefix: prefix.trim_end_matches('/').to_owned(), sent: BTreeMap::new() }
+    }
+}
+
+struct Daemon {
+    /// The broker's host, for the log.
+    broker: String,
+    devices: Vec<Device>,
+    stale_after: u64,
+    state: StateFile,
+    snapshots: watch::Sender<String>,
+    client: AsyncClient,
+    republish: Option<Republish>,
+}
+
+impl Daemon {
+    /// Runs until interrupted (`Ok`) or the MQTT client gives up (`Err`).
+    /// A lost connection is neither: `events` reconnects on the next poll.
+    async fn run(&mut self, events: &mut EventLoop) -> Result<()> {
+        let mut tick = tokio::time::interval(TICK);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => self.on_tick(),
+                event = events.poll() => match event {
+                    Ok(Event::Incoming(Packet::ConnAck(_))) => self.on_connected().await?,
+                    Ok(Event::Incoming(Packet::Publish(p))) => self.on_message(&p.topic, &p.payload).await?,
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!("broker: {e}; retrying in {} s", RECONNECT_DELAY.as_secs());
+                        tokio::time::sleep(RECONNECT_DELAY).await;
+                    }
+                },
+                _ = tokio::signal::ctrl_c() => return Ok(()),
+            }
+        }
+    }
+
+    fn on_tick(&mut self) {
+        self.state.save_if_due(&self.devices, now());
+        // Online flags age with time, not only with messages.
+        self.broadcast();
+    }
+
+    /// Subscriptions do not outlive a connection, so this runs on every one.
+    async fn on_connected(&self) -> Result<()> {
+        info!(broker = %self.broker, "connected");
+        for device in &self.devices {
+            self.client.subscribe(device.topic_filter(), QoS::AtMostOnce).await?;
+        }
+        Ok(())
+    }
+
+    async fn on_message(&mut self, topic: &str, payload: &[u8]) -> Result<()> {
+        let Some(device) = self.devices.iter_mut().find(|d| topic_matches(d.topic_filter(), topic)) else { return Ok(()) };
+        match device.ingest(payload, now()) {
+            Ok(()) => self.state.mark_dirty(),
+            Err(e) => debug!(topic, "undecodable payload: {e:#}"),
+        }
+        self.republish().await?;
+        self.broadcast();
+        Ok(())
+    }
+
+    /// Sends each device whose snapshot changed to `<prefix>/<name>/state`.
+    async fn republish(&mut self) -> Result<()> {
+        let Some(republish) = &mut self.republish else { return Ok(()) };
+        let now = now();
+        for device in &self.devices {
+            let body = serde_json::to_string(&device.snapshot(now, self.stale_after))?;
+            if republish.sent.get(device.name()) != Some(&body) {
+                let topic = format!("{}/{}/state", republish.prefix, device.name());
+                self.client.publish(topic, QoS::AtMostOnce, true, body.clone()).await?;
+                republish.sent.insert(device.name().to_owned(), body);
+            }
+        }
+        Ok(())
+    }
+
+    /// Hands socket clients a new line if the snapshot differs from the last.
+    fn broadcast(&self) {
+        let next = render(&self.devices, self.stale_after);
+        self.snapshots.send_if_modified(|current| {
+            let changed = *current != next;
+            if changed {
+                *current = next;
+            }
+            changed
+        });
+    }
+}
+
+/// Serves `rx` on a Unix socket at `path`: the current value on connect, then
+/// every new one, a line each.
 fn serve(path: &Path, rx: watch::Receiver<String>) -> Result<()> {
     if std::os::unix::net::UnixStream::connect(path).is_ok() {
-        anyhow::bail!("another wattwatch already serves {}", path.display());
+        bail!("another wattwatch already serves {}", path.display());
     }
+    // A socket nobody answers on is left over from a daemon that was killed.
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
     info!(socket = %path.display(), "serving");
@@ -261,7 +225,7 @@ fn serve(path: &Path, rx: watch::Receiver<String>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::matches;
+    use super::topic_matches as matches;
 
     #[test]
     fn topic_filters() {

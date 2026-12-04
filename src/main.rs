@@ -3,8 +3,11 @@ mod capture;
 mod client;
 mod config;
 mod daemon;
+mod device;
 mod ecoflow;
 mod proto;
+mod snapshot;
+mod state;
 
 use std::path::PathBuf;
 
