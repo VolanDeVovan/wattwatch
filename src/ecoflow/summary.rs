@@ -8,8 +8,12 @@ use crate::snapshot::{ChargeState, Summary};
 /// Summary port -> the field holding its power.
 const PORTS: &[(&str, &str)] = &[
     ("ac_in", "pow_get_ac_in"),
+    // RIVER 3 has one AC output and one solar input; the DELTA Pro 3 splits both.
+    ("ac_out", "pow_get_ac_out"),
     ("ac_out_hv", "pow_get_ac_hv_out"),
     ("ac_out_lv", "pow_get_ac_lv_out"),
+    ("ac_out_tt30", "pow_get_ac_lv_tt30_out"),
+    ("solar", "pow_get_pv"),
     ("solar_hv", "pow_get_pv_h"),
     ("solar_lv", "pow_get_pv_l"),
     ("dc_12v", "pow_get_12v"),
@@ -20,6 +24,8 @@ const PORTS: &[(&str, &str)] = &[
     ("usb_c2", "pow_get_typec2"),
     ("extra_battery_1", "pow_get_4p8_1"),
     ("extra_battery_2", "pow_get_4p8_2"),
+    // The DELTA Pro 3's Power In/Out port (smart generator, home panel).
+    ("power_io", "pow_get_5p8"),
 ];
 
 pub fn summarise(fields: &Fields) -> Summary {
@@ -112,7 +118,7 @@ mod tests {
 
     #[test]
     fn ports_are_positive_and_only_those_reported() {
-        // What a RIVER 3 Plus sends: its AC output is pow_get_ac_out, which has no port yet.
+        // What a RIVER 3 Plus sends.
         let f = fields(&[
             ("pow_get_ac_in", json!(31.58)),
             ("pow_get_ac_out", json!(-29.45)),
@@ -120,6 +126,6 @@ mod tests {
             ("pow_get_12v", json!(0.0)),
         ]);
         let ports: Vec<_> = summarise(&f).ports.into_iter().collect();
-        assert_eq!(ports, [("ac_in", 31.58), ("dc_12v", 0.0), ("usb_c1", 2.14)]);
+        assert_eq!(ports, [("ac_in", 31.58), ("ac_out", 29.45), ("dc_12v", 0.0), ("usb_c1", 2.14)]);
     }
 }
