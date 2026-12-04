@@ -8,8 +8,10 @@ mod proto;
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
+
+use crate::capture::Capture;
 
 /// Local telemetry from power stations that normally only talk to their
 /// vendor's cloud.
@@ -86,13 +88,7 @@ async fn main() -> Result<()> {
         Command::Watch { socket: s } => client::watch(&socket(s)).await,
         Command::Capture { listen, out, seconds } => capture::run(&listen, &out, seconds).await,
         Command::BridgeConfig { captures, remote, cafile } => {
-            let captures = captures
-                .iter()
-                .map(|p| {
-                    let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
-                    Ok(serde_json::from_str(&text)?)
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let captures = captures.iter().map(|path| Capture::load(path)).collect::<Result<Vec<_>>>()?;
             print!("{}", bridge::render(&captures, &remote, &cafile));
             Ok(())
         }
