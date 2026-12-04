@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,6 +46,8 @@ impl Capture {
 /// Writes a file only its owner can read: captures and keys hold secrets.
 fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
     let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    // `mode` only applies to a file it creates.
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     file.write_all(contents)?;
     Ok(())
 }
@@ -382,5 +384,17 @@ mod tests {
         assert_eq!(c.observe(0xe0, &[]).unwrap(), Reply::Close);
         assert_eq!(c.observe(0x62, &[0, 1]).unwrap(), Reply::Nothing);
         assert!(c.observe(0x82, &[0x12]).is_err());
+    }
+
+    #[test]
+    fn private_files_stay_private_when_overwritten() {
+        let path = std::env::temp_dir().join(format!("wattwatch-test-{}-private", std::process::id()));
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&path, b"new").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let contents = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((mode, contents.as_slice()), (0o600, b"new".as_slice()));
     }
 }
