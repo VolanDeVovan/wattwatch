@@ -1,0 +1,32 @@
+# wattwatch configuration: ~/.config/wattwatch/config.toml by default.
+
+# A device silent for this long is reported offline.
+stale_after_secs = 60
+
+# socket = "/run/user/1000/wattwatch.sock"      # default: $XDG_RUNTIME_DIR/wattwatch.sock
+# state_file = "/var/lib/wattwatch/state.json"  # default: $XDG_STATE_HOME/wattwatch/state.json
+
+# The MQTT broker the devices talk to (see docs/router-setup.md).
+[broker]
+host = "192.168.0.1"
+port = 1883
+username = "wattwatch"
+password_file = "/run/secrets/wattwatch-mqtt"   # first line is the password
+# client_id = "wattwatch-desktop"               # default: wattwatch-<hostname>
+
+# Optional: republish decoded state as retained JSON to <prefix>/<name>/state.
+# [publish]
+# prefix = "wattwatch"
+
+[[device]]
+name = "pc"
+label = "PC"
+type = "ecoflow"
+serial = "MR51XXXXXXXXXXXX"
+
+[[device]]
+name = "router"
+label = "Router"
+type = "ecoflow"
+serial = "R351XXXXXXXXXXXX"
+# model = "DELTA 2"   # shown instead of the guess from the serial prefix
