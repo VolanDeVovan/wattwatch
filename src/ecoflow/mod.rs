@@ -209,7 +209,27 @@ pub struct Summary {
 
 /// Model name from the serial number's prefix, where we know it.
 pub fn model(serial: &str) -> Option<&'static str> {
-    const PREFIXES: &[(&str, &str)] = &[("MR51", "DELTA Pro 3")];
+    // Third-generation power stations, from rabits/ha-ef-ble's device table.
+    const PREFIXES: &[(&str, &str)] = &[
+        ("MR51", "DELTA Pro 3"),
+        ("MR53", "DELTA Pro 3E"),
+        ("P231", "DELTA 3"),
+        ("P351", "DELTA 3 Plus"),
+        ("D3N1", "DELTA 3 Max"),
+        ("D3M1", "DELTA 3 Max Plus"),
+        ("D751", "DELTA 3 Ultra"),
+        ("D511", "DELTA 3 Ultra Plus"),
+        ("PR11", "DELTA 3 1000 Air"),
+        ("PR12", "DELTA 3 1000 Air"),
+        ("PR21", "DELTA 3 2000 Air"),
+        ("R631", "RIVER 3 Plus"),
+        ("R634", "RIVER 3 Plus"),
+        ("R635", "RIVER 3 Plus Wireless"),
+        ("R651", "RIVER 3"),
+        ("R653", "RIVER 3"),
+        ("R654", "RIVER 3 UPS"),
+        ("R655", "RIVER 3 UPS"),
+    ];
     PREFIXES.iter().find(|(p, _)| serial.starts_with(p)).map(|(_, m)| *m)
 }
 

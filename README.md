@@ -24,8 +24,9 @@ Setting up the broker and the redirect: [docs/router-setup.md](docs/router-setup
 
 ## Supported devices
 
-Third-generation stations, which send protobuf: **DELTA Pro 3** (tested),
-DELTA 3 and RIVER 3 (same message layout, untested). Field names come from the
+Third-generation stations, which send protobuf: **DELTA Pro 3** and
+**RIVER 3 Plus** (tested), the rest of the DELTA 3 and RIVER 3 lines (same
+message layout, untested). Field names come from the
 schemas in [tolwi/hassio-ecoflow-cloud](https://github.com/tolwi/hassio-ecoflow-cloud)
 (Apache-2.0).
 
@@ -69,7 +70,7 @@ wattwatch cert -o DIR               self-signed certificate for the vendor broke
 ```
 $ wattwatch status
 PC (DELTA Pro 3): 99%, idle, grid, in 296 W, out 297 W
-Router (DELTA 2): 100%, discharging, ON BATTERY, in 0 W, out 18 W, 21h40m left
+Router (RIVER 3 Plus): 64%, discharging, ON BATTERY, in 0 W, out 18 W, 7h40m left
 ```
 
 The daemon serves snapshots on `$XDG_RUNTIME_DIR/wattwatch.sock`: one JSON

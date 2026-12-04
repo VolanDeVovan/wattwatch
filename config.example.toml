@@ -28,5 +28,5 @@ serial = "MR51XXXXXXXXXXXX"
 name = "router"
 label = "Router"
 type = "ecoflow"
-serial = "R351XXXXXXXXXXXX"
-# model = "DELTA 2"   # shown instead of the guess from the serial prefix
+serial = "R631XXXXXXXXXXXX"
+# model = "RIVER 3 Plus"   # shown instead of the guess from the serial prefix

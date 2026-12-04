@@ -32,7 +32,7 @@ certificate. On your machine:
 ```sh
 wattwatch cert -o cert
 scp -O cert/server.crt cert/server.key root@192.168.0.1:/etc/mosquitto/
-ssh root@192.168.0.1 'chmod 644 /etc/mosquitto/server.crt; chown mosquitto /etc/mosquitto/server.key; chmod 600 /etc/mosquitto/server.key'
+ssh root@192.168.0.1 'chmod 644 /etc/mosquitto/server.crt; chown mosquitto:mosquitto /etc/mosquitto/server.key; chmod 600 /etc/mosquitto/server.key'
 ```
 
 (`scp -O`: OpenWrt's dropbear has no SFTP server.)
@@ -96,11 +96,14 @@ the network changes.
 Each station logs in with its own captured credentials; wattwatch gets a user
 that may only read, plus write its own `wattwatch/` tree for `[publish]`.
 
+The station's username and password are in its capture file
+(`"username"`, `"password"`). On the router:
+
 ```sh
+umask 077
 touch /etc/mosquitto/passwd
 mosquitto_passwd -b /etc/mosquitto/passwd '<station username>' '<station password>'   # per station
 mosquitto_passwd -b /etc/mosquitto/passwd wattwatch '<a password of your choice>'
-chown mosquitto /etc/mosquitto/passwd; chmod 600 /etc/mosquitto/passwd
 ```
 
 `/etc/mosquitto/acl`:
@@ -114,6 +117,14 @@ pattern readwrite /ota/+/+/+/%c/reply
 user wattwatch
 topic read /sys/#
 topic readwrite wattwatch/#
+```
+
+Mosquitto refuses (in future versions) or warns about files it does not own
+or that others can read:
+
+```sh
+chown mosquitto:mosquitto /etc/mosquitto/passwd /etc/mosquitto/acl
+chmod 600 /etc/mosquitto/passwd /etc/mosquitto/acl
 ```
 
 ## 6. Mosquitto config and the bridge
@@ -153,7 +164,9 @@ connection_messages true
 
 ```sh
 cat bridges.conf | ssh root@192.168.0.1 'cat >> /etc/mosquitto/mosquitto.conf'
-ssh root@192.168.0.1 'chmod 600 /etc/mosquitto/mosquitto.conf; chown mosquitto /etc/mosquitto/mosquitto.conf; /etc/init.d/mosquitto enable; /etc/init.d/mosquitto restart'
+ssh root@192.168.0.1 'chown mosquitto:mosquitto /etc/mosquitto/mosquitto.conf; chmod 600 /etc/mosquitto/mosquitto.conf
+  /etc/init.d/mosquitto enable; /etc/init.d/mosquitto restart
+  conntrack -D -p tcp --dport 8883   # make the stations reconnect now'
 ```
 
 ## 7. Check
@@ -162,12 +175,22 @@ ssh root@192.168.0.1 'chmod 600 /etc/mosquitto/mosquitto.conf; chown mosquitto /
 logread -e mosquitto | tail
 ```
 
-should show, per station, the bridge connecting (`Connecting bridge cloud-<serial>`)
-and the station logging in (`New client connected from 192.168.0.80 as <serial>`).
-From the LAN:
+should show, per station, the bridge connecting (`Connecting bridge cloud-<serial>`;
+Mosquitto logs nothing more when that succeeds) and the station logging in
+(`New client connected from 192.168.0.80 as <serial>`). The bridges show up as
+the router's own connections to port 8883:
 
 ```sh
-mosquitto_sub -h 192.168.0.1 -u wattwatch -P '<password>' -t '/sys/#' -v | head
+grep 'dport=8883 ' /proc/net/nf_conntrack | grep ESTABLISHED
+```
+
+From the LAN, `*_reply` topics arriving means the cloud answers through the
+bridge:
+
+```sh
+mosquitto_sub -h 192.168.0.1 -u wattwatch -P '<password>' -t '/sys/#' -F '%t' | head
+# Anonymous access must be refused:
+mosquitto_sub -h 192.168.0.1 -t '#' -C 1     # Connection Refused: not authorised
 ```
 
 Then run `wattwatch run` with `[broker] host = "192.168.0.1"` and the
