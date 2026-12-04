@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use rumqttc::{AsyncClient, Event, EventLoop, MqttOptions, Packet, QoS};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixListener;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
@@ -89,6 +90,16 @@ fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_owned()).unwrap_or_else(|_| "host".into())
 }
 
+/// Resolves on SIGINT or SIGTERM, the latter being how systemd stops a service.
+async fn shutdown_signal() -> Result<()> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result?,
+        _ = terminate.recv() => {}
+    }
+    Ok(())
+}
+
 /// The socket line for the devices as they are now.
 fn render(devices: &[Device], stale_after: u64) -> String {
     let now = now();
@@ -121,10 +132,12 @@ struct Daemon {
 }
 
 impl Daemon {
-    /// Runs until interrupted (`Ok`) or the MQTT client gives up (`Err`).
+    /// Runs until told to stop (`Ok`) or the MQTT client gives up (`Err`).
     /// A lost connection is neither: `events` reconnects on the next poll.
     async fn run(&mut self, events: &mut EventLoop) -> Result<()> {
         let mut tick = tokio::time::interval(TICK);
+        let shutdown = shutdown_signal();
+        tokio::pin!(shutdown);
         loop {
             tokio::select! {
                 _ = tick.tick() => self.on_tick(),
@@ -137,7 +150,7 @@ impl Daemon {
                         tokio::time::sleep(RECONNECT_DELAY).await;
                     }
                 },
-                _ = tokio::signal::ctrl_c() => return Ok(()),
+                result = &mut shutdown => return result,
             }
         }
     }
