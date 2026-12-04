@@ -123,10 +123,12 @@ impl Telemetry {
         };
         let ac_in_v = self.f("plug_in_info_ac_in_vol");
         let ac_in_w = self.f("pow_get_ac_in");
-        let grid = match (ac_in_v, self.f("plug_in_info_ac_in_flag"), ac_in_w) {
+        // Mains voltage first: the DELTA Pro 3 reports plug_in_info_ac_in_flag 0
+        // while running on mains, so the flag is only a last resort.
+        let grid = match (ac_in_v, ac_in_w, self.f("plug_in_info_ac_in_flag")) {
             (Some(v), _, _) => Some(v > 80.0),
-            (None, Some(flag), _) => Some(flag != 0.0),
-            (None, None, Some(w)) => Some(w > 1.0),
+            (None, Some(w), _) => Some(w > 1.0),
+            (None, None, Some(flag)) => Some(flag != 0.0),
             _ => None,
         };
         // Output powers are reported negative.
@@ -268,6 +270,16 @@ mod tests {
     fn field_f32(num: u32, v: f32, out: &mut Vec<u8>) {
         varint(u64::from(num) << 3 | 5, out);
         out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[test]
+    fn grid_follows_voltage_not_the_flag() {
+        let mut t = Telemetry::default();
+        t.fields.insert("plug_in_info_ac_in_flag".into(), json!(0));
+        t.fields.insert("pow_get_ac_in".into(), json!(574.0));
+        assert_eq!(t.summary().grid, Some(true));
+        t.fields.insert("plug_in_info_ac_in_vol".into(), json!(0.0));
+        assert_eq!(t.summary().grid, Some(false));
     }
 
     #[test]
